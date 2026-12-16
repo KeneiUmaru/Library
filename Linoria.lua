@@ -60,6 +60,11 @@
                                                   -- (Library.SavedOpen = that value, nil for an older file), the
                                                   -- tab that was showing, how far each tab's columns were scrolled
                                                   -- and which sub-tab each tabbox was on
+        Library:WatchRedirects('Name')            -- feature links: getgenv().Name = 'Tab->Section->Sub-tab->Control'
+                                                  -- (any executor, before or after the menu loads) or output reading
+                                                  -- 'Name->Tab->...' opens the menu there and flashes the control.
+                                                  -- Library:Redirect(path) does it from code; Settings > Menu > Copy
+                                                  -- feature link copies a control's line (Library:StartLinkPicker)
         Library.Animations = true                 -- eased toggles, sliders, hovers, dropdowns, tab switch, folding, button
                                                   -- flash, notifications and the menu fade; false snaps them (Settings >
                                                   -- Menu > Animations). Library:Animate(inst, time, goal) / :CreateTween
@@ -98,13 +103,16 @@ local LastTouch = nil;
 local HeldTouches = {};
 local Mouse = setmetatable({}, { __index = function(_, Key) return (LastTouch or PlayerMouse)[Key]; end });
 
+-- True while the feature link picker (Library:StartLinkPicker) waits for a click: controls then do not react.
+local LinkPicking = false;
+
 local function IsClick(Input)
     if Input.UserInputType == Enum.UserInputType.Touch then
         HeldTouches[Input] = true;
         LastTouch = Input.Position;
-        return true;
+        return not LinkPicking;
     end;
-    return Input.UserInputType == Enum.UserInputType.MouseButton1;
+    return Input.UserInputType == Enum.UserInputType.MouseButton1 and not LinkPicking;
 end;
 
 -- Replaces IsMouseButtonPressed(MouseButton1) in drag loops so they also run while a finger is down.
@@ -130,9 +138,10 @@ local FINGER_CLEARANCE = 48; -- px between a touch and its tooltip, so the finge
 local TOUCH_HOLD = 1;
 local LongPressed = {}; -- touch -> true
 
-local function IsTap(Input)
+-- Ungated: the link picker reads its own taps with it.
+local function IsTapAny(Input)
     if Input.UserInputType ~= Enum.UserInputType.Touch then
-        return IsClick(Input);
+        return Input.UserInputType == Enum.UserInputType.MouseButton1;
     end;
 
     IsClick(Input);
@@ -147,6 +156,10 @@ local function IsTap(Input)
 
     return Input.UserInputState == Enum.UserInputState.End and (Input.Position - Start).Magnitude <= TAP_SLOP
         and not LongPressed[Input];
+end;
+
+local function IsTap(Input)
+    return IsTapAny(Input) and not LinkPicking;
 end;
 
 local ProtectGui = protectgui or (syn and syn.protect_gui) or (function() end);
@@ -213,7 +226,7 @@ local Library = {
     ScreenGui = ScreenGui;
     PanelGuis = PanelGuis;
 
-    Version = 23;         -- bump when the public API changes; clients check this against the GitHub copy
+    Version = 24;         -- bump when the public API changes; clients check this against the GitHub copy
                           -- 14: AddSlider Info.Format(Value) -> display text
                           -- 15: AddDropdown Info.ValueIcons
                           -- 16: Groupbox:AddIconLabel
@@ -2753,6 +2766,13 @@ do
     end;
 end;
 
+-- For feature links (Library:Redirect, the link picker). ElementRows: each row a control put in a list of controls
+-- (groupbox, sub-tab, dependency box) -> every row that control made (a slider: title, spacer, track). ButtonBoxes:
+-- each button's own frame, so one button of a pair is told from the other. SubTabButtons: tabbox strip button -> tab.
+local ElementRows = setmetatable({}, { __mode = 'k' });
+local ButtonBoxes = setmetatable({}, { __mode = 'k' });
+local SubTabButtons = setmetatable({}, { __mode = 'k' });
+
 local BaseGroupbox = {};
 
 do
@@ -3018,7 +3038,7 @@ do
                 });
                 Library:AddToRegistry(Remove, { TextColor3 = 'FontColor'; });
                 Remove.Activated:Connect(function()
-                    if not Library:MouseIsOverOpenedFrame() and type(Info.OnRemove) == 'function' then
+                    if not LinkPicking and not Library:MouseIsOverOpenedFrame() and type(Info.OnRemove) == 'function' then
                         Library:SafeCallback(Info.OnRemove, Item.Id);
                     end;
                 end);
@@ -3111,6 +3131,7 @@ do
                 { BorderColor3 = 'OutlineColor' }
             );
 
+            ButtonBoxes[Outer] = true;
             return Outer, Inner, Label
         end
 
@@ -5429,6 +5450,45 @@ do
     end;
 
     BaseGroupbox.__index = Funcs;
+
+    -- Records which rows each Add* call made (ElementRows). A call nested in another (the AddBlank inside AddButton)
+    -- ends first, so the outer call's group is the one its rows keep. A dependency box is not a control. Title is
+    -- the name the call was given: a link uses it, not the text shown (a compact slider shows its value there).
+    for Name, Add in next, Funcs do
+        if Name:sub(1, 3) == 'Add' and Name ~= 'AddDependencyBox' then
+            Funcs[Name] = function(self, ...)
+                local Container = self.Container;
+                local Before = {};
+                for _, Row in next, Container:GetChildren() do
+                    Before[Row] = true;
+                end;
+
+                local Result = table.pack(Add(self, ...));
+                local Group = {};
+                for Index = 1, select('#', ...) do
+                    local Arg = select(Index, ...);
+                    if type(Arg) == 'table' then
+                        Group.Title = Arg.Title or Arg.Text;
+                        break;
+                    end;
+                end;
+                if Group.Title == nil and (Name == 'AddLabel' or Name == 'AddIconLabel' or Name == 'AddButton') then
+                    Group.Title = (...);
+                end;
+                if type(Group.Title) ~= 'string' then
+                    Group.Title = nil;
+                end;
+                for _, Row in next, Container:GetChildren() do
+                    if not Before[Row] and Row:IsA('GuiObject') then
+                        table.insert(Group, Row);
+                        ElementRows[Row] = Group;
+                    end;
+                end;
+
+                return table.unpack(Result, 1, Result.n);
+            end;
+        end;
+    end;
     BaseGroupbox.__namecall = function(Table, Key, ...)
         return Funcs[Key](...);
     end;
@@ -6663,6 +6723,534 @@ function Library:ResetLayout()
     end;
 
     Library:SaveLayout();
+end;
+
+-- Feature links. A path names a control by what the menu shows, 'Tab->Section->Sub-tab->Control': case, spaces and
+-- punctuation do not count, and an exact name wins over one it starts ('Import' finds 'Import Config'). The section
+-- and sub-tab may be left out (a tabbox's own name does not show in the menu): the control is then looked for in the
+-- whole tab, and a sub-tab name in the section's place finds its tabbox.
+local function LinkKey(Text)
+    return (tostring(Text):gsub('<[^>]+>', ''):lower():gsub('[^%w]', ''));
+end;
+
+-- A name as a link shows it: no rich text tags, its first line, no '>' (the separator).
+local function LinkText(Text)
+    return (tostring(Text):gsub('<[^>]+>', ''):match('^[^\n]*'):gsub('>', ' '):match('^%s*(.-)%s*$'));
+end;
+
+-- List of { Name = ... }: the exact match, else the first that starts with Key.
+local function PickByName(List, Key)
+    local Prefix;
+    for _, Item in next, List do
+        local Name = LinkKey(Item.Name);
+        if Name == Key then
+            return Item;
+        end;
+        if not Prefix and Key ~= '' and Name:sub(1, #Key) == Key then
+            Prefix = Item;
+        end;
+    end;
+    return Prefix;
+end;
+
+local function SectionName(Section)
+    return Section.Key:sub(#Section.Tab.Name + 2);
+end;
+
+local function SectionOf(Object)
+    for _, Section in next, Library.Sections do
+        if Object == Section.Outer or Object:IsDescendantOf(Section.Outer) then
+            return Section;
+        end;
+    end;
+end;
+
+-- The control row an object is in (a row in ElementRows), or nil for a section's header and strip.
+local function RowOf(Object)
+    while Object do
+        if ElementRows[Object] then
+            return Object;
+        end;
+        Object = Object.Parent;
+    end;
+end;
+
+-- The frames that make up the control around Object: the button itself for a button (one of a pair is not the
+-- other), else every row its Add* call made.
+local function ControlBox(Object)
+    local Probe = Object;
+    while Probe and not ElementRows[Probe] do
+        if ButtonBoxes[Probe] then
+            return { Probe };
+        end;
+        Probe = Probe.Parent;
+    end;
+    if Probe and ButtonBoxes[Probe] then
+        return { Probe };
+    end;
+    return Probe and ElementRows[Probe];
+end;
+
+-- Screen rectangle of a box's shown frames (spacer rows left out), or nil.
+local function BoxRect(Box)
+    local Left, Top, Right, Bottom;
+    for _, Part in next, Box do
+        if Part.Visible and Part.AbsoluteSize.Y > 0 and (Part:IsA('TextLabel') or #Part:GetChildren() > 0) then
+            local P, S = Part.AbsolutePosition, Part.AbsoluteSize;
+            Left, Top = math.min(Left or P.X, P.X), math.min(Top or P.Y, P.Y);
+            Right, Bottom = math.max(Right or P.X + S.X, P.X + S.X), math.max(Bottom or P.Y + S.Y, P.Y + S.Y);
+        end;
+    end;
+    return Left, Top, Right, Bottom;
+end;
+
+-- The name a control goes by in a link: its first text (a slider's or dropdown's title, a toggle's or button's label).
+local function BoxTitle(Box)
+    for _, Part in next, Box do
+        local List = Part:GetDescendants();
+        table.insert(List, 1, Part);
+        for _, Object in next, List do
+            if (Object:IsA('TextLabel') or Object:IsA('TextButton')) and LinkKey(Object.Text) ~= '' then
+                return LinkText(Object.Text);
+            end;
+        end;
+    end;
+end;
+
+-- A control's name in links: the one its Add* call was given, else its first text (one of a button pair, a
+-- dropdown without a title: shortcut: an untitled control's link follows its shown value, give it a Text if needed).
+local function TitleOf(Box)
+    local Title = Box.Title and LinkText(Box.Title);
+    if Title and LinkKey(Title) ~= '' then
+        return Title;
+    end;
+    return BoxTitle(Box);
+end;
+
+-- The link to Object (anything in a section: a control, or the section itself), without the getgenv() part.
+function Library:LinkFor(Object)
+    local Section = Object and SectionOf(Object);
+    if not Section then
+        return nil;
+    end;
+
+    local Parts = { LinkText(Section.Tab.Name), LinkText(SectionName(Section)) };
+    if Section.Tabbox then -- always named, so the link opens the right one
+        local Active;
+        for Name, SubTab in next, Section.Tabbox.Tabs do
+            if SubTabButtons[Object] == SubTab or Object:IsDescendantOf(SubTab.Container) then
+                Active = Name;
+            elseif not Active and Section.Tabbox.ActiveTab == SubTab then
+                Active = Name;
+            end;
+        end;
+        table.insert(Parts, LinkText(Active or ''));
+    end;
+
+    local Box = ControlBox(Object);
+    local Title = Box and TitleOf(Box);
+    if Title then
+        table.insert(Parts, Title);
+    end;
+    return table.concat(Parts, '->');
+end;
+
+-- What a path points at: { Entry (tab), Section, SubTab, Box (its frames), Target (Box[1]), Problem }. Resolves as deep as
+-- it can; Problem names the first part that matched nothing. No Entry: not even the tab matched.
+function Library:ResolveRedirect(Path)
+    local Parts = {};
+    for Part in tostring(Path):gmatch('[^>]+') do
+        local Text = Part:gsub('%-%s*$', ''):match('^%s*(.-)%s*$');
+        if LinkKey(Text) ~= '' then
+            table.insert(Parts, { Text = Text, Key = LinkKey(Text) });
+        end;
+    end;
+
+    local Tabs = {};
+    for _, Entry in next, LayoutTabs do
+        table.insert(Tabs, { Name = Entry.Name, Entry = Entry });
+    end;
+    local Tab = Parts[1] and PickByName(Tabs, Parts[1].Key);
+    if not Tab then
+        return { Problem = ('no tab "%s"'):format(Parts[1] and Parts[1].Text or tostring(Path)) };
+    end;
+
+    local Result = { Entry = Tab.Entry };
+    local Sections, SubTabs = {}, {};
+    for _, Section in next, Library.Sections do
+        if Section.Tab.LeftSide == Tab.Entry.Left then
+            table.insert(Sections, { Name = SectionName(Section), Section = Section });
+            for Name, SubTab in next, Section.Tabbox and Section.Tabbox.Tabs or {} do
+                table.insert(SubTabs, { Name = Name, Section = Section, SubTab = SubTab });
+            end;
+        end;
+    end;
+
+    local Index = 2;
+    local Picked = Parts[Index] and PickByName(Sections, Parts[Index].Key);
+    if Picked then
+        Result.Section, Index = Picked.Section, Index + 1;
+    end;
+    if Parts[Index] and (not Result.Section or Result.Section.Tabbox) then
+        local Own = {};
+        for _, Item in next, SubTabs do
+            if not Result.Section or Item.Section == Result.Section then
+                table.insert(Own, Item);
+            end;
+        end;
+        local Sub = PickByName(Own, Parts[Index].Key);
+        if Sub then
+            Result.Section, Result.SubTab, Index = Sub.Section, Sub.SubTab, Index + 1;
+        end;
+    end;
+
+    if not Parts[Index] then
+        return Result;
+    end;
+    if Parts[Index + 1] then -- a part in between matched nothing: say so, still look for the control (the last part)
+        Result.Problem = ('no "%s" in %s'):format(Parts[Index].Text, Result.Section and SectionName(Result.Section) or Tab.Entry.Name);
+    end;
+
+    local Wanted = Parts[#Parts];
+    local Best, BestScore = nil, 0;
+    for _, Item in next, Sections do
+        local Section = Item.Section;
+        if not Result.Section or Section == Result.Section then
+            local Roots = {};
+            if Section.Tabbox then
+                for _, Sub in next, SubTabs do
+                    if Sub.Section == Section and (not Result.SubTab or Sub.SubTab == Result.SubTab) then
+                        table.insert(Roots, { Root = Sub.SubTab.Container, SubTab = Sub.SubTab });
+                    end;
+                end;
+            elseif Section.Content then
+                table.insert(Roots, { Root = Section.Content() });
+            end;
+
+            for _, Scope in next, Roots do
+                for _, Object in next, Scope.Root and Scope.Root:GetDescendants() or {} do
+                    local Box = (Object:IsA('TextLabel') or Object:IsA('TextButton')) and RowOf(Object) and ControlBox(Object);
+                    if Box then
+                        local Key = LinkKey(TitleOf(Box) or '');
+                        local Score = (Key == Wanted.Key and 2) or (Key ~= '' and Key:sub(1, #Wanted.Key) == Wanted.Key and 1) or 0;
+                        if Score > BestScore then
+                            Best, BestScore = { Section = Section, SubTab = Scope.SubTab, Box = Box }, Score;
+                            if Score == 2 then
+                                break;
+                            end;
+                        end;
+                    end;
+                end;
+                if BestScore == 2 then
+                    break;
+                end;
+            end;
+        end;
+        if BestScore == 2 then
+            break;
+        end;
+    end;
+
+    if not Best then
+        Result.Problem = Result.Problem or ('no "%s" in %s'):format(Wanted.Text, Result.Section and SectionName(Result.Section) or Tab.Entry.Name);
+        return Result;
+    end;
+
+    Result.Section, Result.SubTab, Result.Box = Best.Section, Best.SubTab, Best.Box;
+    Result.Target = Best.Box[1];
+    return Result;
+end;
+
+local RedirectToken, RedirectFlash;
+
+-- An accent box pulsing over Box for a few seconds. In the section's own frame (it scrolls and floats with it):
+-- never in a list of controls, where a UIListLayout would place it.
+local function FlashBox(Box, Section)
+    local Left, Top, Right, Bottom = BoxRect(Box);
+    if not Left then
+        return;
+    end;
+
+    local Anchor = Section.Outer;
+    local Scale = math.max(ParentScaleOf(Anchor), 0.01);
+    local Origin = Anchor.AbsolutePosition;
+    local Flash = Library:Create('Frame', {
+        Name = 'LinkFlash';
+        BackgroundColor3 = Library.AccentColor;
+        BackgroundTransparency = 0.8;
+        BorderSizePixel = 0;
+        Position = UDim2.fromOffset((Left - Origin.X) / Scale - 3, (Top - Origin.Y) / Scale - 3);
+        Size = UDim2.fromOffset((Right - Left) / Scale + 6, (Bottom - Top) / Scale + 6);
+        ZIndex = 12; -- over the controls, under the column shades and popups
+        Parent = Anchor;
+    });
+    local Stroke = Library:Create('UIStroke', { Color = Library.AccentColor; Thickness = 2; Parent = Flash });
+
+    if Library.Animations then
+        local Pulse = TweenInfo.new(0.45, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, 2, true);
+        TweenService:Create(Stroke, Pulse, { Transparency = 0.75 }):Play();
+        TweenService:Create(Flash, Pulse, { BackgroundTransparency = 0.95 }):Play();
+    end;
+
+    task.delay(2.8, function()
+        if Flash.Parent then
+            Library:Animate(Flash, 0.3, { BackgroundTransparency = 1 });
+            Library:Animate(Stroke, 0.3, { Transparency = 1 });
+            task.wait(0.32);
+            Flash:Destroy();
+        end;
+    end);
+
+    return Flash;
+end;
+
+-- Opens the menu on Path (see above) and flashes what it points at: the tab, unfolded section and sub-tab are shown
+-- and the column scrolled to it. Never presses anything. A part that matched nothing is reported in a notification
+-- and the deepest part that did match is shown. A newer redirect replaces one still under way.
+function Library:Redirect(Path)
+    if Library:NeedsUIThread() then
+        return Library:RunOnUIThread(Library.Redirect, Library, Path);
+    end;
+
+    local Result = Library:ResolveRedirect(Path);
+    if Result.Problem then
+        Library:Notify('Feature link: ' .. Result.Problem, 5);
+    end;
+    if not Result.Entry then
+        return false;
+    end;
+
+    local Token = {};
+    RedirectToken = Token;
+    if RedirectFlash then
+        RedirectFlash:Destroy();
+        RedirectFlash = nil;
+    end;
+
+    local Opening = not Library.Toggled;
+    if Opening then
+        Library:Toggle(true);
+    end;
+    Result.Entry.Tab:ShowTab();
+
+    local Section = Result.Section;
+    if not Section then
+        return true;
+    end;
+    if Section.Folded then
+        Library:SetSectionFolded(Section, false);
+    end;
+    if Result.SubTab and Section.Tabbox.ActiveTab ~= Result.SubTab then
+        Result.SubTab:Show();
+    end;
+
+    task.spawn(function()
+        -- the open fade, tab slide, unfolding and sub-tab switch end first: the flash goes on the final layout, and
+        -- a fade would take it in with the rest
+        task.wait((Opening and (Library.MenuFadeTime or 0.2) or 0) + 0.3);
+        if RedirectToken ~= Token or not ScreenGui.Parent then
+            return;
+        end;
+
+        local Box = Result.Box;
+        if Result.Target then
+            local Probe = Result.Target;
+            while Probe and Probe ~= Section.Outer do
+                if Probe:IsA('GuiObject') and not Probe.Visible then
+                    Library:Notify(('Feature link: "%s" is hidden until the setting it depends on is on'):format(TitleOf(Box) or '?'), 6);
+                    Box = nil;
+                    break;
+                end;
+                Probe = Probe.Parent;
+            end;
+        end;
+        Box = Box or { Section.Outer };
+
+        local _, Top, _, Bottom = BoxRect(Box);
+        local Column = Section.Outer.Parent;
+        if Top and Column and Column:IsA('ScrollingFrame') then
+            local View, Height = Column.AbsolutePosition.Y, Column.AbsoluteWindowSize.Y;
+            if Top < View + 16 or Bottom > View + Height - 16 then
+                local Y = Column.CanvasPosition.Y + (Top - View) - math.max((Height - (Bottom - Top)) / 2, 16);
+                Y = math.clamp(Y, 0, math.max(Column.AbsoluteCanvasSize.Y - Height, 0));
+                Library:Animate(Column, 0.25, { CanvasPosition = Vector2.new(0, Y) });
+                task.wait(0.27);
+                if RedirectToken ~= Token or not ScreenGui.Parent then
+                    return;
+                end;
+            end;
+        end;
+
+        RedirectFlash = FlashBox(Box, Section);
+    end);
+
+    return true;
+end;
+
+-- Takes feature links from outside the menu. getgenv()[Name] = 'Tab->...' works on any executor and before the menu
+-- has loaded (it is checked four times a second and cleared once used). Output reading 'Name->Tab->...' works where
+-- the executor's print reaches LogService (Volt's does not; TestService:Message does).
+function Library:WatchRedirects(Name)
+    assert(type(Name) == 'string' and Name:match('^[%a_][%w_]*$'), 'WatchRedirects: a getgenv() key, letters and digits');
+    Library.RedirectName = Name;
+
+    local Env = getgenv();
+    task.spawn(function()
+        while ScreenGui.Parent and Library.RedirectName == Name do
+            local Pending = Env[Name];
+            if type(Pending) == 'string' then
+                Env[Name] = nil;
+                Library:Redirect(Pending);
+            end;
+            task.wait(0.25);
+        end;
+    end);
+
+    local Pattern = Name:lower() .. '%s*%-?>';
+    table.insert(Library.Signals, game:GetService('LogService').MessageOut:Connect(function(Message)
+        local _, Last = tostring(Message):lower():find(Pattern);
+        if Last and Library.RedirectName == Name then
+            -- up to the end of the path when it sits in an error message: [string "DeltaHub->..."]:1: ...
+            Library:Redirect(Message:sub(Last + 1):match('^[^"\'%]\n]*'));
+        end;
+    end));
+end;
+
+-- Feature link picker: the next control clicked has its link copied, as the line that brings whoever runs it there.
+-- Meanwhile controls do not react (IsClick / IsTap); tabs, sub-tabs and scrolling still work. Escape, a right click
+-- or a click outside the menu ends it.
+function Library:StartLinkPicker()
+    if LinkPicking then
+        return;
+    end;
+    if not Library.RedirectName then
+        Library:Notify('Feature links are not on in this script', 4);
+        return;
+    end;
+
+    LinkPicking = true;
+    local Armed = os.clock() + 0.2; -- the click that started it is not the pick
+    local Connections = {};
+
+    local Hover = Library:Create('Frame', {
+        Name = 'LinkPick';
+        BackgroundColor3 = Library.AccentColor;
+        BackgroundTransparency = 0.85;
+        BorderSizePixel = 0;
+        Visible = false;
+        ZIndex = 250;
+        Parent = ScreenGui;
+    });
+    Library:Create('UIStroke', { Color = Library.AccentColor; Thickness = 1; Parent = Hover });
+    local Tag = Library:Create('TextLabel', {
+        AnchorPoint = Vector2.new(0, 1);
+        AutomaticSize = Enum.AutomaticSize.X;
+        BackgroundColor3 = Library.MainColor;
+        BorderColor3 = Library.AccentColor;
+        Position = UDim2.new(0, 0, 0, -3);
+        Size = UDim2.fromOffset(0, 18);
+        Font = Library.Font;
+        TextColor3 = Library.FontColor;
+        TextSize = 13;
+        ZIndex = 251;
+        Parent = Hover;
+    });
+    Library:Create('UIPadding', { PaddingLeft = UDim.new(0, 4); PaddingRight = UDim.new(0, 4); Parent = Tag });
+    Library:Notify('Click a setting to copy its feature link. Escape cancels', 4);
+
+    local function Stop()
+        if not LinkPicking then
+            return;
+        end;
+        LinkPicking = false;
+        for _, Connection in next, Connections do
+            Connection:Disconnect();
+        end;
+        Hover:Destroy();
+    end;
+
+    -- 'subtab', button / 'control', object, section / 'menu' (the menu but not a section) / nil (outside the menu)
+    local function Under(Position)
+        local Ok, Objects = pcall(function()
+            return ScreenGui.Parent:GetGuiObjectsAtPosition(Position.X, Position.Y);
+        end);
+        local InMenu = false;
+        for _, Object in next, Ok and Objects or {} do
+            if Object ~= Hover and not Object:IsDescendantOf(Hover) and Object.Name ~= 'LinkFlash' then
+                if SubTabButtons[Object] then
+                    return 'subtab', Object;
+                end;
+                local Section = SectionOf(Object); -- a floating section is in a ScreenGui of its own
+                local Column = Section and Section.Outer.Parent;
+                if Column and Column:IsA('ScrollingFrame') and not PointInFrame(Column, Position) then
+                    Section = nil; -- a row scrolled out of its column is still hit there
+                end;
+                if Section then
+                    return 'control', Object, Section;
+                end;
+                InMenu = InMenu or Object:IsDescendantOf(ScreenGui);
+            end;
+        end;
+        return InMenu and 'menu' or nil;
+    end;
+
+    local function ShowHover(Position)
+        local Kind, Object, Section = Under(Position);
+        local Box = Kind == 'control' and (ControlBox(Object) or { Section.Outer });
+        local Left, Top, Right, Bottom;
+        if Box then
+            Left, Top, Right, Bottom = BoxRect(Box);
+        end;
+        Hover.Visible = Left ~= nil;
+        if Left then
+            local Origin = ScreenGui.AbsolutePosition;
+            Hover.Position = UDim2.fromOffset(Left - Origin.X - 2, Top - Origin.Y - 2);
+            Hover.Size = UDim2.fromOffset(Right - Left + 4, Bottom - Top + 4);
+            Tag.Text = Library:LinkFor(Object) or '';
+        end;
+    end;
+
+    table.insert(Connections, InputService.InputChanged:Connect(function(Input)
+        if Input.UserInputType == Enum.UserInputType.MouseMovement or Input.UserInputType == Enum.UserInputType.Touch then
+            ShowHover(Input.Position);
+        end;
+    end));
+
+    table.insert(Connections, InputService.InputBegan:Connect(function(Input)
+        if not ScreenGui.Parent or not Library.Toggled
+            or Input.KeyCode == Enum.KeyCode.Escape or Input.UserInputType == Enum.UserInputType.MouseButton2 then
+            Stop();
+            return;
+        end;
+        if os.clock() < Armed or not IsTapAny(Input) or not LinkPicking then
+            return;
+        end;
+
+        -- a text box the click focused would take the typing that follows
+        task.defer(function()
+            local Focused = InputService:GetFocusedTextBox();
+            if Focused and Focused:IsDescendantOf(ScreenGui) then
+                Focused:ReleaseFocus();
+            end;
+        end);
+
+        local Kind, Object = Under(Input.Position);
+        if Kind == 'subtab' then
+            SubTabButtons[Object]:Show();
+            return;
+        elseif Kind == 'menu' then
+            return; -- the tab bar (its tabs still switch), the title...
+        elseif Kind ~= 'control' then
+            Stop();
+            return;
+        end;
+
+        local Link = Library:LinkFor(Object);
+        local Line = ('getgenv().%s = %q'):format(Library.RedirectName, Link);
+        local Copied = type(setclipboard) == 'function' and pcall(setclipboard, Line);
+        Stop();
+        Library:Notify(Copied and ('Feature link copied: ' .. Link) or ('Feature link: ' .. Line), 6);
+    end));
 end;
 
 -- The column of the section's own tab under Point, and the LayoutOrder that puts the box in front of the first
@@ -8984,6 +9572,7 @@ function Library:CreateWindow(...)
 
                 Tab.Container = Container;
                 Tabbox.Tabs[Name] = Tab;
+                SubTabButtons[Button] = Tab;
 
                 setmetatable(Tab, BaseGroupbox);
 
@@ -9015,7 +9604,34 @@ function Library:CreateWindow(...)
 
         -- fires on release (mouse too) and not after a swipe that scrolled the strip
         TabButton.Activated:Connect(function()
-            Tab:ShowTab();
+            if Window.ActiveTab ~= Tab then
+                Tab:ShowTab();
+            end;
+        end);
+
+        -- A finger that wobbles a few px inside the sideways-scrolling strip starts a scroll and Roblox drops Activated
+        -- (user report 2026-12-17, Delta: the top tabs often did not open on a tap). A touch that went down on the tab
+        -- and comes up within TAP_SLOP * 2 of where it landed opens it too; a real swipe moves further and scrolls.
+        -- Both paths skip the open tab, so a double fire cannot restart its slide.
+        TabButton.InputBegan:Connect(function(Input)
+            if Input.UserInputType ~= Enum.UserInputType.Touch then
+                return;
+            end;
+            local Start = Input.Position;
+            local Ended;
+            Ended = InputService.InputEnded:Connect(function(EndInput)
+                if EndInput ~= Input then
+                    return;
+                end;
+                Ended:Disconnect();
+                if (EndInput.Position - Start).Magnitude <= TAP_SLOP * 2 and not LongPressed[Input] then
+                    Library:RunOnUIThread(function()
+                        if Window.ActiveTab ~= Tab and TabButton.Parent then
+                            Tab:ShowTab();
+                        end;
+                    end);
+                end;
+            end);
         end);
 
         -- This was the first tab added, so we show it by default.
@@ -9732,6 +10348,7 @@ local ThemeManager = {} do
 		Options.GlowSize:OnChanged(ApplyGlow)
 		Options.GlowStrength:OnChanged(ApplyGlow)
 		MenuGroup:AddDivider()
+		MenuGroup:AddButton({ Text = 'Copy feature link', Func = function() Library:StartLinkPicker() end, Tooltip = 'Then click any setting: a line that opens the menu on it is copied, to show someone where a feature is. Escape cancels' })
 		MenuGroup:AddButton({ Text = 'Reset layout', Func = function() Library:ResetLayout() end, Tooltip = 'Drag a section by its title to move it, or drop it outside the menu to keep it on screen. This puts every section back' })
 		MenuGroup:AddButton('Unload', function() Library:Unload() end)
 
