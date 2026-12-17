@@ -8798,7 +8798,9 @@ function Library:CreateWindow(...)
             Text = '';
             AutoButtonColor = false;
             Size = UDim2.new(0, TabButtonWidth + TAB_PADDING * 2, 1, 0);
-            ZIndex = 1;
+            -- ZIndexBehavior is Global: at 1 the strip (TabArea, ZIndex 7) lay over its own buttons and took the finger
+            -- for scrolling, so taps on phones often missed. Invisible itself, so raising it changes nothing on screen.
+            ZIndex = 8;
             Parent = TabArea;
         });
 
